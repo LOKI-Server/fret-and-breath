@@ -81,14 +81,14 @@ export function guitarMap(source, tuning) {
       for (const [column, positions] of [...columns].sort(([a], [b]) => a - b)) {
         if (events.length === MAX_EVENTS) break;
         while (currentBar < barLines.length && barLines[currentBar] < column) currentBar++;
-        events.push({ positions, measure: measure + currentBar + 1, beats: 1 });
+        events.push({ positions, measure: measure + currentBar + 1 });
       }
       const lastLine = rows[staff].trimEnd();
       measure += Math.max(1, barLines.length + (lastLine.endsWith("|") ? 0 : 1));
     }
   }
-  if (source.trim() && !events.length && !warnings.length) warnings.push("No fretted notes found. Paste six-line ASCII tab or enter frets in a blank staff.");
-  if (events.length === MAX_EVENTS) warnings.push("The map shows up to 512 events per section. Split longer passages into sections.");
+  if (source.trim() && !events.length && !warnings.length) warnings.push("No fretted notes found. Paste six-line ASCII tab or insert a blank staff.");
+  if (events.length === MAX_EVENTS) warnings.push("Keep each piece under 512 notes. Split longer passages into more pieces.");
   return { strings, events, warnings };
 }
 
@@ -130,6 +130,6 @@ export function ocarinaMap(source, tuning) {
     }
     events.push({ midi, beats, measure, rest: isRest, covered: fingering === undefined ? null : fingering.split(" ").filter(Boolean) });
   }
-  if (events.length === MAX_EVENTS) warnings.push("The map shows up to 512 events per section. Split longer passages into sections.");
+  if (events.length === MAX_EVENTS) warnings.push("Keep each piece under 512 notes. Split longer passages into more pieces.");
   return { tonic, events, warnings };
 }

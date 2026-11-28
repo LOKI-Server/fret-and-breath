@@ -3,9 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_BODY: usize = 96 * 1024;
-const MAX_ARRANGEMENTS: u32 = 200;
-const COLUMNS: &str =
-    "id,title,artist,instrument,tuning,tempo,stage,section_count,done_count,revision,updated";
+const MAX_SONGS: u32 = 300;
+const MAX_PARTS: usize = 12;
+const MAX_PIECES: usize = 24;
+const COLUMNS: &str = "id,name,part_count,piece_count,revision,updated";
 
 #[derive(askama::Template)]
 #[template(path = "home.html")]
@@ -14,82 +15,87 @@ struct Home<'a> {
     csrf: &'a str,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Section {
+struct Piece {
     name: String,
-    source: String,
-    done: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Arrangement {
-    title: String,
-    artist: String,
     instrument: String,
     tuning: String,
-    tempo: u16,
-    stage: String,
-    notes: String,
-    sections: Vec<Section>,
+    notation: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Part {
+    name: String,
+    pieces: Vec<Piece>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Song {
+    name: String,
+    parts: Vec<Part>,
     revision: Option<i64>,
 }
 
-impl Arrangement {
+fn named(name: &mut String, limit: usize) -> bool {
+    *name = name.trim().to_owned();
+    !name.is_empty() && name.chars().count() <= limit
+}
+
+impl Song {
     fn validate(&mut self) -> Result<()> {
-        self.title = self.title.trim().to_owned();
-        self.artist = self.artist.trim().to_owned();
-        if self.title.is_empty()
-            || self.title.chars().count() > 100
-            || self.artist.chars().count() > 100
-        {
-            return Err(Error::bad(
-                "Enter a title and limit the title and artist to 100 characters each.",
-            ));
+        if !named(&mut self.name, 100) {
+            return Err(Error::bad("Give the song a name of up to 100 characters."));
         }
-        if !matches!(self.stage.as_str(), "draft" | "practicing" | "learned")
-            || !(30..=300).contains(&self.tempo)
-        {
+        if self.parts.len() > MAX_PARTS {
+            return Err(Error::bad("A song can have up to 12 parts."));
+        }
+        let mut total = 0;
+        for part in &mut self.parts {
+            if !named(&mut part.name, 60) || part.pieces.len() > MAX_PIECES {
+                return Err(Error::bad(
+                    "Give each part a name of up to 60 characters and at most 24 pieces.",
+                ));
+            }
+            for piece in &mut part.pieces {
+                piece.validate()?;
+                total += piece.notation.len();
+            }
+        }
+        if total > 64 * 1024 {
+            return Err(Error::bad("Keep the song's notation under 64 KiB."));
+        }
+        Ok(())
+    }
+
+    fn piece_count(&self) -> usize {
+        self.parts.iter().map(|part| part.pieces.len()).sum()
+    }
+}
+
+impl Piece {
+    fn validate(&mut self) -> Result<()> {
+        if !named(&mut self.name, 60) || self.notation.len() > 8 * 1024 {
             return Err(Error::bad(
-                "Choose a practice status and a tempo from 30 to 300 BPM.",
+                "Give each piece a name of up to 60 characters and at most 8 KiB of notation.",
             ));
         }
         let pitches: Vec<_> = self.tuning.split_whitespace().collect();
         let count = match self.instrument.as_str() {
             "guitar" => 6,
             "ocarina" => 1,
-            _ => return Err(Error::bad("Choose guitar or ocarina.")),
+            _ => return Err(Error::bad("Choose guitar or ocarina for each piece.")),
         };
         if pitches.len() != count || !pitches.iter().all(|pitch| valid_pitch(pitch)) {
             return Err(Error::bad(if count == 6 {
-                "Enter six pitches from the lowest to highest string, such as E2 A2 D3 G3 B3 E4."
+                "Enter six guitar pitches from the lowest to highest string, such as E2 A2 D3 G3 B3 E4."
             } else {
                 "Choose the ocarina's sounding tonic, such as C5."
             }));
         }
         self.tuning = pitches.join(" ");
-        if !(1..=16).contains(&self.sections.len()) || self.notes.len() > 4096 {
-            return Err(Error::bad(
-                "Keep one to 16 sections and at most 4 KiB of practice notes.",
-            ));
-        }
-        let mut total = 0;
-        for section in &mut self.sections {
-            section.name = section.name.trim().to_owned();
-            if section.name.is_empty()
-                || section.name.chars().count() > 60
-                || section.source.len() > 12 * 1024
-            {
-                return Err(Error::bad(
-                    "Give each section a name of up to 60 characters and at most 12 KiB of notation.",
-                ));
-            }
-            total += section.source.len();
-        }
-        if total > 48 * 1024 {
-            return Err(Error::bad("Keep the combined notation under 48 KiB."));
-        }
         Ok(())
     }
 }
@@ -103,9 +109,11 @@ fn valid_pitch(pitch: &str) -> bool {
 }
 
 fn health(_: Request) -> Result<Response> {
+    // 0.2.0 replaced the practice arrangements with songs and started fresh.
+    Database.execute("DROP TABLE IF EXISTS arrangements", params![])?;
     Database.execute(include_str!("schema.sql"), params![])?;
     Database.execute(
-        "CREATE INDEX IF NOT EXISTS arrangements_account ON arrangements(account,updated DESC)",
+        "CREATE INDEX IF NOT EXISTS songs_account ON songs(account,updated DESC)",
         params![],
     )?;
     Ok(Response::text("ready"))
@@ -124,7 +132,7 @@ fn home(request: Request) -> Result<Response> {
 fn list(request: Request) -> Result<Response> {
     let user = request.context().require_user()?;
     let rows = Database.query(
-        &format!("SELECT {COLUMNS} FROM arrangements WHERE account=? ORDER BY updated DESC,rowid DESC LIMIT {MAX_ARRANGEMENTS}"),
+        &format!("SELECT {COLUMNS} FROM songs WHERE account=? ORDER BY updated DESC,rowid DESC LIMIT {MAX_SONGS}"),
         params![user.id],
     )?;
     Response::json(&rows.rows)
@@ -133,14 +141,14 @@ fn list(request: Request) -> Result<Response> {
 fn read(id: &str, account: &str) -> Result<serde_json::Value> {
     let mut row: serde_json::Value = Database
         .fetch_optional(
-            &format!("SELECT {COLUMNS},notes,sections FROM arrangements WHERE account=? AND id=?"),
+            &format!("SELECT {COLUMNS},parts FROM songs WHERE account=? AND id=?"),
             params![account, id],
         )?
-        .ok_or_else(|| Error::not_found("Arrangement not found."))?;
-    let sections = row["sections"]
+        .ok_or_else(|| Error::not_found("Song not found."))?;
+    let parts = row["parts"]
         .as_str()
-        .ok_or_else(|| Error::internal("Section data is missing."))?;
-    row["sections"] = serde_json::from_str(sections)?;
+        .ok_or_else(|| Error::internal("Part data is missing."))?;
+    row["parts"] = serde_json::from_str(parts)?;
     Ok(row)
 }
 
@@ -156,33 +164,30 @@ fn save(mut request: Request, existing: bool) -> Result<Response> {
     } else {
         loki_sdk::random_id()
     };
-    let mut item: Arrangement = request.json(MAX_BODY)?;
-    item.validate()?;
-    let sections = serde_json::to_string(&item.sections)?;
-    let done_count = item.sections.iter().filter(|section| section.done).count();
+    let mut song: Song = request.json(MAX_BODY)?;
+    song.validate()?;
+    let parts = serde_json::to_string(&song.parts)?;
+    let pieces = song.piece_count();
     let updated = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64;
     if existing {
-        let revision = item
+        let revision = song
             .revision
-            .ok_or_else(|| Error::bad("Reload the arrangement before editing it."))?;
+            .ok_or_else(|| Error::bad("Reload the song before editing it."))?;
         let changed = Database.execute(
-            "UPDATE arrangements SET title=?,artist=?,instrument=?,tuning=?,tempo=?,stage=?,notes=?,sections=?,section_count=?,done_count=?,updated=?,revision=revision+1 WHERE id=? AND account=? AND revision=?",
-            params![item.title,item.artist,item.instrument,item.tuning,item.tempo,item.stage,item.notes,sections,item.sections.len(),done_count,updated,id,account,revision],
+            "UPDATE songs SET name=?,parts=?,part_count=?,piece_count=?,updated=?,revision=revision+1 WHERE id=? AND account=? AND revision=?",
+            params![song.name, parts, song.parts.len(), pieces, updated, id, account, revision],
         )?;
         check_change(changed, &id, &account)?;
     } else {
         let changed = Database.execute(
-            "INSERT INTO arrangements(id,account,title,artist,instrument,tuning,tempo,stage,notes,sections,section_count,done_count,updated) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM arrangements WHERE account=?) < ?",
-            params![id,account,item.title,item.artist,item.instrument,item.tuning,item.tempo,item.stage,item.notes,sections,item.sections.len(),done_count,updated,account,MAX_ARRANGEMENTS],
+            "INSERT INTO songs(id,account,name,parts,part_count,piece_count,updated) SELECT ?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM songs WHERE account=?) < ?",
+            params![id, account, song.name, parts, song.parts.len(), pieces, updated, account, MAX_SONGS],
         )?;
         if changed == 0 {
-            return Err(Error::new(
-                413,
-                "Your library can hold up to 200 arrangements.",
-            ));
+            return Err(Error::new(413, "You can keep up to 300 songs."));
         }
     }
     Ok(Response::json(&read(&id, &account)?)?.with_status(if existing { 200 } else { 201 }))
@@ -193,7 +198,7 @@ fn check_change(changed: u64, id: &str, account: &str) -> Result<()> {
         read(id, account)?;
         return Err(Error::new(
             409,
-            "This arrangement changed in another tab. Reopen it to see the latest version.",
+            "This song changed in another tab. Reopen it to see the latest version.",
         ));
     }
     Ok(())
@@ -209,7 +214,7 @@ fn delete(mut request: Request) -> Result<Response> {
     let id = request.param("id")?.to_owned();
     let body: Deletion = request.json(1024)?;
     let changed = Database.execute(
-        "DELETE FROM arrangements WHERE id=? AND account=? AND revision=?",
+        "DELETE FROM songs WHERE id=? AND account=? AND revision=?",
         params![id, account, body.revision],
     )?;
     check_change(changed, &id, &account)?;
@@ -247,14 +252,88 @@ fn handle(request: Request) -> Result<Response> {
         .get("/static/app.mjs", script)
         .get("/static/notation.mjs", notation)
         .get("/static/fonts/{name}", font)
-        .get("/api/arrangements", list)
-        .post("/api/arrangements", |request| save(request, false))
-        .get("/api/arrangements/{id}", get)
-        .route(Method::Put, "/api/arrangements/{id}", |request| {
+        .get("/api/songs", list)
+        .post("/api/songs", |request| save(request, false))
+        .get("/api/songs/{id}", get)
+        .route(Method::Put, "/api/songs/{id}", |request| {
             save(request, true)
         })
-        .route(Method::Delete, "/api/arrangements/{id}", delete)
+        .route(Method::Delete, "/api/songs/{id}", delete)
         .handle(request)
 }
 
 loki_sdk::export!(handle);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn piece(instrument: &str, tuning: &str) -> Piece {
+        Piece {
+            name: " Intro riff ".into(),
+            instrument: instrument.into(),
+            tuning: tuning.into(),
+            notation: String::new(),
+        }
+    }
+
+    fn song(parts: Vec<Part>) -> Song {
+        Song {
+            name: " River song ".into(),
+            parts,
+            revision: None,
+        }
+    }
+
+    #[test]
+    fn accepts_parts_with_guitar_and_ocarina_pieces() {
+        let mut song = song(vec![
+            Part {
+                name: "Ocarina version".into(),
+                pieces: vec![piece("ocarina", "C5")],
+            },
+            Part {
+                name: "Full".into(),
+                pieces: vec![
+                    piece("guitar", " D2 A2  D3 G3 B3 E4 "),
+                    piece("ocarina", "G4"),
+                ],
+            },
+            Part {
+                name: "Empty for now".into(),
+                pieces: vec![],
+            },
+        ]);
+        song.validate().unwrap();
+        assert_eq!(song.name, "River song");
+        assert_eq!(song.parts[1].pieces[0].name, "Intro riff");
+        assert_eq!(song.parts[1].pieces[0].tuning, "D2 A2 D3 G3 B3 E4");
+        assert_eq!(song.piece_count(), 3);
+    }
+
+    #[test]
+    fn rejects_bad_names_instruments_and_tunings() {
+        assert!(song(vec![]).validate().is_ok());
+        let mut nameless = song(vec![]);
+        nameless.name = "  ".into();
+        assert!(nameless.validate().is_err());
+        let part = |pieces| {
+            vec![Part {
+                name: "Main".into(),
+                pieces,
+            }]
+        };
+        assert!(song(part(vec![piece("piano", "C5")])).validate().is_err());
+        assert!(
+            song(part(vec![piece("guitar", "E2 A2")]))
+                .validate()
+                .is_err()
+        );
+        assert!(song(part(vec![piece("ocarina", "H5")])).validate().is_err());
+        let too_many = (0..=MAX_PARTS).map(|_| Part {
+            name: "x".into(),
+            pieces: vec![],
+        });
+        assert!(song(too_many.collect()).validate().is_err());
+    }
+}

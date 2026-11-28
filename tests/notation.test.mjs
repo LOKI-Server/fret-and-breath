@@ -44,3 +44,10 @@ test("alternate tonic shifts the same fingerings and invalid durations stay out 
   assert.equal(events.length, 3);
   assert.equal(warnings.length, 2);
 });
+
+test("ocarina pieces keep written lengths and ask to split very long passages", () => {
+  const { events, warnings } = ocarinaMap(`${"C5 ".repeat(600)}`, "C5");
+  assert.equal(events.length, 512);
+  assert.match(warnings.at(-1), /Split longer passages into more pieces/);
+  assert.equal(guitarMap(blankTab(STANDARD).replace("----------------", "3---------------"), STANDARD).events[0].beats, undefined);
+});
